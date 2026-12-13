@@ -1,8 +1,9 @@
 /*
  * Bed Occupancy - four-sensor hysteresis with a web console for tuning
  *
- * Four flat-flex (force-sensitive) sensors, each with its own 10k pullup to
- * 3.3V: high = no contact, low = full contact. Each sensor is sampled at 100 Hz
+ * Four flat-flex (force-sensitive) sensors, each between 3.3V and its ADC pin
+ * with its own 1k pulldown and 0.1 uF to ground: near 0 = no contact, higher =
+ * more pressure. Each sensor is sampled at 100 Hz
  * and averaged over 1 s windows; each window's mean runs through a hysteresis
  * filter with that sensor's own low/high cutoffs (see config.h). Each side of
  * the bed is occupied while any of its sensors is. The onboard LED is on while
@@ -16,11 +17,15 @@
  * Commands are accepted from both USB serial and the web console
  * (http://<MDNS_HOSTNAME>.local/); type `help` for the list. Once per window,
  * one line prints: timestamp, each sensor's average, and each side's state.
+ *
+ * Firmware updates go over WiFi with ArduinoOTA (see OTA_CONFIRM_MS).
  */
 
 #include <Arduino.h>
 #include <WiFi.h>
 #include <ESPmDNS.h>
+#include <ArduinoOTA.h>
+#include <esp_ota_ops.h>
 #include <ESPAsyncWebServer.h>
 #include <Preferences.h>
 #include <WebConsole.h>
@@ -37,9 +42,14 @@
 // ============================================================================
 
 struct Cutoffs {
-  uint16_t low;   // occupied below this
-  uint16_t high;  // unoccupied above this
+  uint16_t low;   // unoccupied below this
+  uint16_t high;  // occupied above this
 };
+
+// OTA rollback: tell the Arduino core not to mark a new firmware good at
+// boot; loop() does it after OTA_CONFIRM_MS (see config.h).
+extern "C" bool verifyRollbackLater() { return true; }
+static bool g_otaConfirmed {false};
 
 static Cutoffs  g_cutoffs[NUM_SENSORS];
 static bool     g_occupied[NUM_SENSORS] {};
@@ -166,18 +176,25 @@ static bool    clockValid();
 static int64_t uptimeS();
 static time_t  lastInBedTime();
 
-static void printLastInBed() {
-  char buf[40];
-  const time_t t{lastInBedTime()};
+// A lastInBedTime() value in human-readable form: local "YYYY-MM-DD HH:MM:SS"
+// once the clock is set, "N s after boot" before that, "" for 0
+static void formatLastInBed(char* buf, size_t size, time_t t) {
   if (t == 0) {
-    snprintf(buf, sizeof(buf), "0 (not since boot)");
+    buf[0] = '\0';
   } else if (!clockValid()) {
-    snprintf(buf, sizeof(buf), "%lld s after boot", (long long)t);
+    snprintf(buf, size, "%lld s after boot", (long long)t);
   } else {
     struct tm lt;
     localtime_r(&t, &lt);
-    strftime(buf, sizeof(buf), "%Y-%m-%d %H:%M:%S", &lt);
+    strftime(buf, size, "%Y-%m-%d %H:%M:%S", &lt);
   }
+}
+
+static void printLastInBed() {
+  char buf[40];
+  const time_t t{lastInBedTime()};
+  formatLastInBed(buf, sizeof(buf), t);
+  if (t == 0) snprintf(buf, sizeof(buf), "0 (not since boot)");
   out("Last in bed (%u+ min): %s\n", (unsigned)(IN_BED_MIN_MS / 60000), buf);
 }
 
@@ -219,8 +236,8 @@ static void printHelp() {
   out("  defaults                           restore default cutoffs on all sensors\n");
   out("  help                               this list\n");
   out("Cutoffs apply to each sensor's %u ms average reading.\n", (unsigned)AVERAGE_PERIOD_MS);
-  out("Occupied when average < low, unoccupied when average > high. Low must be below high.\n");
-  out("Example: set 2 low 1400\n");
+  out("Occupied when average > high, unoccupied when average < low. Low must be below high.\n");
+  out("Example: set 2 high 60\n");
 }
 
 // ============================================================================
@@ -439,12 +456,15 @@ static void formatJsonTime(char* buf, size_t size, time_t t) {
 }
 
 // GET STATE_PATH. Runs on the AsyncTCP task.
-//   200 {"left":false,"right":true,"time":1763512345,"lastInBed":1763512345}
+//   200 {"left":false,"right":true,"time":1763512345,"lastInBed":1763512345,
+//        "lastInBedLocal":"2025-11-18 16:32:25"}
 //       time: end of the measurement window, Unix seconds UTC; null until the
 //       clock has been set from NTP
 //       lastInBed: last time the bed had been occupied (either side) for
 //       IN_BED_MIN_MS or longer. 0 at boot; seconds since boot until the clock
 //       is set from NTP, then Unix seconds UTC
+//       lastInBedLocal: lastInBed in human-readable form, local time
+//       "YYYY-MM-DD HH:MM:SS"; "N s after boot" until the clock is set; null at 0
 //   503 {"error":"starting"} until the first measurement window completes
 static void handleState(AsyncWebServerRequest* request) {
   StateSnapshot s;
@@ -458,11 +478,20 @@ static void handleState(AsyncWebServerRequest* request) {
   } else {
     char stamp[24];
     formatJsonTime(stamp, sizeof(stamp), s.measuredAt);
-    char body[128];
+    char local[40];
+    formatLastInBed(local, sizeof(local), s.lastInBed);
+    char localJson[44];
+    if (s.lastInBed != 0) {
+      snprintf(localJson, sizeof(localJson), "\"%s\"", local);
+    } else {
+      snprintf(localJson, sizeof(localJson), "null");
+    }
+    char body[192];
     snprintf(body, sizeof(body),
-             "{\"left\":%s,\"right\":%s,\"time\":%s,\"lastInBed\":%lld}",
+             "{\"left\":%s,\"right\":%s,\"time\":%s,\"lastInBed\":%lld,"
+             "\"lastInBedLocal\":%s}",
              s.left ? "true" : "false", s.right ? "true" : "false", stamp,
-             (long long)s.lastInBed);
+             (long long)s.lastInBed, localJson);
     response = request->beginResponse(200, "application/json", body);
   }
   response->addHeader("Cache-Control", "no-store");
@@ -473,7 +502,32 @@ static void handleState(AsyncWebServerRequest* request) {
 // Network
 // ============================================================================
 
-// Bring up mDNS and the clock the first time WiFi connects, and re-join if it
+// Listen for OTA uploads on <MDNS_HOSTNAME>.local. Our own MDNS.begin()
+// already publishes the hostname, so ArduinoOTA's mDNS is turned off. An
+// upload blocks loop() until it finishes, then the board reboots.
+static void startOta() {
+  ArduinoOTA.setHostname(MDNS_HOSTNAME);
+  ArduinoOTA.setPassword(OTA_PASSWORD);
+  ArduinoOTA.setMdnsEnabled(false);
+  ArduinoOTA.onStart([]() { Serial.println("OTA update starting..."); });
+  ArduinoOTA.onEnd([]() { Serial.println("OTA update done, rebooting."); });
+  ArduinoOTA.onError([](ota_error_t err) { Serial.printf("OTA error %u\n", err); });
+  ArduinoOTA.begin();
+  out("OTA ready.\n");
+}
+
+// A new OTA firmware that's run OTA_CONFIRM_MS is good: cancel rollback.
+// (Harmless no-op for USB-flashed firmware.)
+static void confirmFirmware() {
+  if (!g_otaConfirmed && millis() >= OTA_CONFIRM_MS) {
+    g_otaConfirmed = true;
+    if (esp_ota_mark_app_valid_cancel_rollback() == ESP_OK) {
+      out("Firmware confirmed.\n");
+    }
+  }
+}
+
+// Bring up mDNS, OTA, and the clock the first time WiFi connects, and re-join if it
 // drops. Sensing never waits on the network.
 static void serviceWifi() {
   static bool          announced{false};
@@ -487,6 +541,7 @@ static void serviceWifi() {
     } else {
       Serial.println("mDNS failed");
     }
+    startOta();
     const String ip{WiFi.localIP().toString()};
     out("Web console: http://%s.local/  (http://%s/)\n", MDNS_HOSTNAME, ip.c_str());
     out("State:       http://%s.local%s  (http://%s%s)\n", MDNS_HOSTNAME, STATE_PATH,
@@ -541,9 +596,9 @@ static void finishWindow() {
   for (size_t i{0}; i < NUM_SENSORS; i++) {
     g_mean[i] = (uint16_t)((g_sum[i] + g_accumCount / 2) / g_accumCount);
 
-    if (!g_occupied[i] && g_mean[i] < g_cutoffs[i].low) {
+    if (!g_occupied[i] && g_mean[i] > g_cutoffs[i].high) {
       g_occupied[i] = true;
-    } else if (g_occupied[i] && g_mean[i] > g_cutoffs[i].high) {
+    } else if (g_occupied[i] && g_mean[i] < g_cutoffs[i].low) {
       g_occupied[i] = false;
     }
     side[SENSOR_SIDES[i]] |= g_occupied[i];
@@ -609,6 +664,8 @@ void loop() {
   pollWebCommand();
   serviceWifi();
   serviceClock();
+  ArduinoOTA.handle();
+  confirmFirmware();
 
   // Send buffered output to the browser
   webConsole.loop();

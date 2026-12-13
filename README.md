@@ -8,7 +8,7 @@ Four sensors, one LED:
 
 | Signal | Pin | Notes |
 |---|---|---|
-| Sensor 0 | GPIO0 (ADC1_CH0) | Right side. Each sensor has its own 10k pullup to 3.3V. High = no contact, low = full contact |
+| Sensor 0 | GPIO0 (ADC1_CH0) | Right side. Each sensor sits between 3.3V and its pin, with its own 1k pulldown and 0.1 µF to ground. Near 0 = no contact, higher = more pressure |
 | Sensor 1 | GPIO1 (ADC1_CH1) | Right side |
 | Sensor 2 | GPIO3 (ADC1_CH3) | Left side |
 | Sensor 3 | GPIO4 (ADC1_CH4) | Left side |
@@ -18,20 +18,13 @@ GPIO2 is skipped because it's a strapping pin (pulling it low at boot can stop t
 
 The main loop samples all four sensors at 100 Hz and averages each sensor over 1 s windows (100 samples). Averaging cuts ADC and supply-rail noise, and a 1 s window spans a whole number of 50 Hz and 60 Hz mains cycles, so hum pickup cancels. Once per window, each sensor's average (12-bit, 0–4095) goes through a hysteresis filter with its own pair of cutoffs:
 
-- below `low` → **occupied**
-- above `high` → **unoccupied**
+- above `high` → **occupied**
+- below `low` → **unoccupied**
 - in between → keeps its previous state
 
 Each side of the bed is occupied while either of its two sensors is (sides are assigned in `SENSOR_SIDES` in `src/config.h`). The LED is on while either side is occupied.
 
-Each sensor has its own default cutoffs, chosen from in-bed logs and set in `src/config.h`:
-
-| Sensor | Side | `low` | `high` |
-|---|---|---|---|
-| S0 | right (primary) | 1300 | 2700 |
-| S1 | right (backup) | 1400 | 2700 |
-| S2 | left (primary) | 1000 | 2100 |
-| S3 | left (backup) | 1700 | 2600 |
+Each sensor has its own default cutoffs, set in `src/config.h`. They all start at `low` 20, `high` 50. Empty, the sensors read 1–7. A pressed sensor reads roughly 80–2000. When you're sitting up, one sensor on a side can drop back to the noise floor while the other one carries the side.
 
 You can change them at runtime, per sensor (see below).
 
@@ -40,12 +33,12 @@ You can change them at runtime, per sensor (see below).
 The same commands work over USB serial (`pio device monitor`) and in the browser at **http://bedoccupancy.local/** (or the IP address printed at boot). The web console is a plain terminal page from [WebConsole](https://github.com/TravisLlado/WebConsole): output on a dark background and a command line at the bottom, with Up/Down to recall earlier commands. Once per second, both print one line: the local time the window finished (`--:--:--` until the clock has been set), the average reading of S0–S3, and each side's state:
 
 ```
-23:14:07 | 4095 1120 3702 4095 | L ---  R OCC
+23:14:07 |  576  125    2    2 | L ---  R OCC
 ```
 
 | Command | What it does |
 |---|---|
-| `set <0-3\|all> <low\|high> <value>` | Set a cutoff in raw ADC counts, e.g. `set 2 low 1400`. `low` must stay below `high` |
+| `set <0-3\|all> <low\|high> <value>` | Set a cutoff in raw ADC counts, e.g. `set 2 high 60`. `low` must stay below `high` |
 | `show` | Print every sensor's cutoffs, the bed's last-in-bed time, uptime with the last reset reason, the current occupied streak, and the latest readings |
 | `defaults` | Restore the default cutoffs on all sensors |
 | `help` | List commands |
@@ -56,7 +49,7 @@ Wi-Fi credentials come from the shared `credentials.h`, found through the `CREDE
 
 ### ADC note
 
-With 11 dB attenuation the ESP32-C3 ADC is accurate to about 2.5V and saturates around 2.9V or higher, so readings near the top of the range (sensor barely touched) all read about the same. That's fine for detecting occupancy, which happens toward the low end. If the top end matters, add a divider or a lower-value pullup.
+With 11 dB attenuation the ESP32-C3 ADC is accurate to about 2.5V and saturates around 2.9V or higher. With 1k pulldowns, the readings seen so far top out around 2000 (about 1.6V), well inside the accurate range. Occupancy is decided near the bottom of the range, where an empty sensor reads 1–7.
 
 ## HTTP interface (for other nodes)
 
@@ -67,7 +60,7 @@ GET http://bedoccupancy.local/state
 ```
 
 ```json
-{"left":false,"right":true,"time":1763512345,"lastInBed":1763512345}
+{"left":false,"right":true,"time":1763512345,"lastInBed":1763512345,"lastInBedLocal":"2025-11-18 16:32:25"}
 ```
 
 | Field | Meaning |
@@ -75,6 +68,7 @@ GET http://bedoccupancy.local/state
 | `left`, `right` | Whether that side of the bed is occupied |
 | `time` | When the measurement was taken (end of its 1 s averaging window), Unix seconds UTC. `null` until the clock has been set from NTP after boot |
 | `lastInBed` | Last time the bed (either side) had been occupied for 5 minutes or longer. `0` at boot. Seconds since boot until the clock is set from NTP, then Unix seconds UTC |
+| `lastInBedLocal` | `lastInBed` in human-readable form: local time `YYYY-MM-DD HH:MM:SS` (same timezone as the console). `"N s after boot"` until the clock is set from NTP, `null` when `lastInBed` is `0` |
 
 **Last in bed.** If at least 5 minutes (`IN_BED_MIN_MS` in `src/config.h`) have passed since the bed was last empty (neither side occupied), `lastInBed` updates to now every second. Get in at 12:00 and it reads 12:05 at 12:05, then tracks the current time while either of you stays. Once both sides are empty at 13:00, it holds 13:00 until the bed is next occupied for 5 minutes straight. The value starts at 0 on every boot. It's stored as seconds since boot, and once NTP sets the clock it's published shifted by the offset between time since boot and real time, so a stretch recorded before the sync still reports the right time. A reboot mid-stretch restarts the 5-minute count.
 
@@ -89,7 +83,16 @@ There's no battery-backed clock, so the board sets its time from NTP (`pool.ntp.
 
 ## Build & flash
 
+Uploads go over WiFi with ArduinoOTA, to `bedoccupancy.local`:
+
 ```sh
-pio run -t upload
+pio run -t upload        # over WiFi (same as -t upload_ota)
+pio run -t upload_usb    # over USB, serial port auto-detected
 pio device monitor
 ```
+
+In the PlatformIO sidebar the same two uploads are under the `demo` env's **Custom** folder: **Upload OTA** and **Upload USB**. `ota_upload.py` reads `OTA_PASSWORD` from the shared `credentials.h`, the same file the firmware reads it from.
+
+The board starts listening for OTA once WiFi joins. While an upload runs, sensing pauses; when it's done the board reboots into the new firmware. A new firmware has to run for 60 s (`OTA_CONFIRM_MS` in `src/config.h`) before it's marked good. If it crashes or reboots before then, the bootloader rolls back to the previous firmware, so a bad upload can't lock out further OTA updates.
+
+**The first time**, flash over USB (`pio run -t upload_usb`), since the firmware already on the board doesn't listen for OTA yet.

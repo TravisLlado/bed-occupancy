@@ -22,18 +22,18 @@ static_assert(sizeof(SENSOR_SIDES) / sizeof(SENSOR_SIDES[0]) == NUM_SENSORS,
 constexpr uint16_t ADC_MAX {4095};
 
 // Default hysteresis cutoffs per sensor, raw ADC counts. A sensor flips to
-// OCCUPIED when its 1 s average reading drops below `low`, and back to
-// UNOCCUPIED when it rises above `high`. Tune at runtime with the `set`
+// OCCUPIED when its 1 s average reading rises above `high`, and back to
+// UNOCCUPIED when it drops below `low`. Tune at runtime with the `set`
 // command; tuned values are saved to flash and override these.
 //
-// Chosen from in-bed logs. S0 and S2 are each side's primary sensor: their
-// readings stay well below `low` all night. S1 and S3 are backups that can
-// spike above 3000 while occupied, so their `high` favors releasing reliably
-// when empty. S2's `high` sits below the ~2250-2600 it reads while only the
-// right side is occupied, so a false trigger clears instead of latching.
+// Each sensor sits between 3.3V and its ADC pin, with a 1k pulldown and 0.1 uF
+// to ground, so the reading rises with pressure. Empty, every sensor reads
+// 1-7. Occupied, a pressed sensor reads roughly 80-2000; the other sensor on
+// that side can fall back to the noise floor (e.g. sitting up), which is fine
+// since a side is occupied while either of its sensors is.
 //                                              S0    S1    S2    S3
-constexpr uint16_t DEFAULT_CUTOFF_LOW[]  {    1300, 1400, 1000, 1700};
-constexpr uint16_t DEFAULT_CUTOFF_HIGH[] {    2700, 2700, 2100, 2600};
+constexpr uint16_t DEFAULT_CUTOFF_LOW[]  {      20,   20,   20,   20};
+constexpr uint16_t DEFAULT_CUTOFF_HIGH[] {      50,   50,   50,   50};
 static_assert(sizeof(DEFAULT_CUTOFF_LOW) / sizeof(DEFAULT_CUTOFF_LOW[0]) == NUM_SENSORS &&
               sizeof(DEFAULT_CUTOFF_HIGH) / sizeof(DEFAULT_CUTOFF_HIGH[0]) == NUM_SENSORS,
               "Default cutoffs need one entry per sensor");
@@ -96,6 +96,15 @@ constexpr const char* MDNS_HOSTNAME {"bedoccupancy"};
 constexpr const char* STATE_PATH    {"/state"};
 constexpr uint16_t    SERVER_PORT   {80};
 
+// Over-the-air updates //////////////////////////////////////////////////////
+
+// ArduinoOTA listens on <MDNS_HOSTNAME>.local once WiFi joins (upload with
+// `pio run -t upload`, password OTA_PASSWORD from credentials.h). A newly
+// uploaded firmware must run this long with OTA listening before it's marked
+// good; if it crashes or reboots sooner, the bootloader rolls back to the
+// previous firmware, so a bad upload can't lock out further OTA updates.
+constexpr uint32_t OTA_CONFIRM_MS {60000};
+
 // Serial //////////////////////////////////////////////////////////////////////
 
 constexpr uint32_t SERIAL_BAUD_RATE {115200};
@@ -105,7 +114,9 @@ constexpr size_t CMD_MAX_LEN {64};
 
 // Flash storage ///////////////////////////////////////////////////////////////
 
-// Preferences (NVS) namespace for the tuned cutoffs
-constexpr const char* PREFS_NAMESPACE {"bedocc"};
+// Preferences (NVS) namespace for the tuned cutoffs. Changed from "bedocc"
+// when the sensors moved from pullups to pulldowns, so cutoffs tuned for the
+// old circuit aren't loaded.
+constexpr const char* PREFS_NAMESPACE {"bedocc2"};
 
 // End of file /////////////////////////////////////////////////////////////////

@@ -5,3 +5,5 @@ build/
 compile_commands.json
 .DS_Store
 credentials.h
+*.b#[0-9]*
+*.s#[0-9]*
