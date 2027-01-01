@@ -39,13 +39,29 @@ The same commands work over USB serial (`pio device monitor`) and in the browser
 | Command | What it does |
 |---|---|
 | `set <0-3\|all> <low\|high> <value>` | Set a cutoff in raw ADC counts, e.g. `set 2 high 60`. `low` must stay below `high` |
-| `show` | Print every sensor's cutoffs, the bed's last-in-bed time, uptime with the last reset reason, the current occupied streak, and the latest readings |
+| `show` | Print the software version, every sensor's cutoffs, the bed's last-in-bed time, uptime with the last reset reason, the current occupied streak, and the latest readings |
 | `defaults` | Restore the default cutoffs on all sensors |
 | `help` | List commands |
 
-Cutoffs you set are saved to flash (NVS) and survive reboots and reflashing. Use `defaults` to clear them.
+Cutoffs you set are saved to flash (NVS) along with the software version, which is the UTC time `src/main.cpp` was compiled. At boot, saved cutoffs are loaded only if the version saved with them is at least as new as the running firmware. Otherwise the firmware overwrites them with its own defaults and prints that it did. So:
 
-Wi-Fi credentials come from the shared `credentials.h`, found through the `CREDENTIALS_INCLUDE` environment variable (same setup as the blinds and thermostat projects). Sensing doesn't depend on Wi-Fi: if the network is down, the sensors and LED keep working, and the board retries the connection every 60 s.
+- Cutoffs survive reboots, and reflashing the same build.
+- Flashing a newer build resets them to the defaults in `src/config.h`, even if the defaults didn't change. Copy tuned values you want to keep into `config.h` first.
+- Flashing an older build keeps them.
+
+The version changes whenever `main.cpp` is recompiled: after a change to it, `config.h` or the build flags, or after a clean build. Rebuilding unchanged code keeps it. The version and git commit print at boot and with `show`.
+
+Wi-Fi credentials come from the shared `credentials.h`, found through the `CREDENTIALS_INCLUDE` environment variable (same setup as the blinds and thermostat projects). Sensing doesn't depend on Wi-Fi: if the network is down, the sensors and LED keep working, and the board retries the connection every 60 s (`WIFI_RETRY_INTERVAL_MS` in `src/config.h`).
+
+### Automatic restarts
+
+The board restarts itself when:
+
+- **WiFi has been down for 5 minutes** (`WIFI_RESTART_TIMEOUT_MS`), counted from boot or from when the connection dropped. During a long outage it restarts every 5 minutes until the network is back, and each restart resets `lastInBed` to 0.
+- **The program hangs**: a watchdog resets the board if the main loop stops for 30 s (`WATCHDOG_TIMEOUT_S`).
+- **The program crashes**: it resets immediately.
+
+The reason for the last reset prints at boot and with `show`. A WiFi restart shows as `software restart`, as does the restart after an OTA upload.
 
 ### ADC note
 

@@ -24,7 +24,8 @@ constexpr uint16_t ADC_MAX {4095};
 // Default hysteresis cutoffs per sensor, raw ADC counts. A sensor flips to
 // OCCUPIED when its 1 s average reading rises above `high`, and back to
 // UNOCCUPIED when it drops below `low`. Tune at runtime with the `set`
-// command; tuned values are saved to flash and override these.
+// command; tuned values are saved to flash and override these until a newer
+// build is flashed (see BUILD_TIME in main.cpp).
 //
 // Each sensor sits between 3.3V and its ADC pin, with a 1k pulldown and 0.1 uF
 // to ground, so the reading rises with pressure. Empty, every sensor reads
@@ -52,7 +53,6 @@ enum LedState : uint8_t {
 
 constexpr uint32_t LOOP_PERIOD_MS         {10};     // 100 Hz sensor sampling
 constexpr uint32_t AVERAGE_PERIOD_MS      {1000};   // averaging window, 1 Hz output
-constexpr uint32_t WIFI_CHECK_INTERVAL_MS {60000};  // re-join if disconnected
 
 // Samples averaged per output. Occupancy decisions and the readings printout
 // both run once per window, on the window's mean. A 1 s window spans a whole
@@ -96,6 +96,19 @@ constexpr const char* MDNS_HOSTNAME {"bedoccupancy"};
 constexpr const char* STATE_PATH    {"/state"};
 constexpr uint16_t    SERVER_PORT   {80};
 
+// While disconnected, try to re-join this often. After this long without a
+// connection (since boot or since it dropped), restart the board.
+constexpr uint32_t WIFI_RETRY_INTERVAL_MS  {60UL * 1000UL};
+constexpr uint32_t WIFI_RESTART_TIMEOUT_MS {5UL * 60UL * 1000UL};
+static_assert(WIFI_RETRY_INTERVAL_MS < WIFI_RESTART_TIMEOUT_MS,
+              "WiFi must be retried before the board gives up and restarts");
+
+// Watchdog ////////////////////////////////////////////////////////////////////
+
+// Reset the board if loop() (or setup()) stops running for this long. OTA
+// uploads block loop() but feed the watchdog as data arrives.
+constexpr uint32_t WATCHDOG_TIMEOUT_S {30};
+
 // Over-the-air updates //////////////////////////////////////////////////////
 
 // ArduinoOTA listens on <MDNS_HOSTNAME>.local once WiFi joins (upload with
@@ -118,5 +131,8 @@ constexpr size_t CMD_MAX_LEN {64};
 // when the sensors moved from pullups to pulldowns, so cutoffs tuned for the
 // old circuit aren't loaded.
 constexpr const char* PREFS_NAMESPACE {"bedocc2"};
+
+// Key for the software version (BUILD_TIME) that saved the cutoffs
+constexpr const char* PREFS_VERSION_KEY {"version"};
 
 // End of file /////////////////////////////////////////////////////////////////

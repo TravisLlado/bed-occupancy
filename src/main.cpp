@@ -19,6 +19,9 @@
  * one line prints: timestamp, each sensor's average, and each side's state.
  *
  * Firmware updates go over WiFi with ArduinoOTA (see OTA_CONFIRM_MS).
+ *
+ * The board restarts itself if loop() hangs (WATCHDOG_TIMEOUT_S) or WiFi stays
+ * down (WIFI_RESTART_TIMEOUT_MS). Crashes restart it via the panic handler.
  */
 
 #include <Arduino.h>
@@ -31,11 +34,49 @@
 #include <WebConsole.h>
 #include <esp_sntp.h>
 #include <esp_system.h>
+#include <esp_task_wdt.h>
 #include <esp_timer.h>
 #include <stdarg.h>
 #include <time.h>
 #include "config.h"
 #include "credentials.h"
+
+// ============================================================================
+// Software version
+// ============================================================================
+
+// Unix seconds from the compiler's __DATE__ ("Jan  5 2026") and __TIME__
+// ("23:14:07"), which build_info.py makes UTC
+static constexpr uint32_t parseBuildTime(const char* d, const char* t) {
+  constexpr char MONTHS[] {"JanFebMarAprMayJunJulAugSepOctNovDec"};
+  int month{0};
+  while (MONTHS[month * 3] != d[0] || MONTHS[month * 3 + 1] != d[1] ||
+         MONTHS[month * 3 + 2] != d[2]) {
+    month++;
+  }
+  const int day{(d[4] == ' ' ? 0 : d[4] - '0') * 10 + (d[5] - '0')};
+  const int year{(d[7] - '0') * 1000 + (d[8] - '0') * 100 + (d[9] - '0') * 10 + (d[10] - '0')};
+
+  // Days since 1970-01-01, counting years from March so leap days come last
+  const int y{month < 2 ? year - 1 : year};
+  const int m{(month + 10) % 12};
+  const int days{365 * y + y / 4 - y / 100 + y / 400 + (153 * m + 2) / 5 + day - 1 - 719468};
+
+  const int secs{((t[0] - '0') * 10 + (t[1] - '0')) * 3600 +
+                 ((t[3] - '0') * 10 + (t[4] - '0')) * 60 + (t[6] - '0') * 10 + (t[7] - '0')};
+  return (uint32_t)days * 86400UL + (uint32_t)secs;
+}
+static_assert(parseBuildTime("Jan  1 1970", "00:00:00") == 0);
+static_assert(parseBuildTime("Feb 29 2024", "12:34:56") == 1709210096);
+static_assert(parseBuildTime("Dec 31 2026", "23:59:59") == 1798761599);
+
+// The software version: when this file was compiled. Saved alongside the
+// cutoffs to tell which build they came from. Keep it in this file: main.cpp
+// includes config.h, so changing a default always recompiles it, while
+// rebuilding or reflashing unchanged code keeps the same version.
+static constexpr uint32_t BUILD_TIME {parseBuildTime(__DATE__, __TIME__)};
+
+extern const char* const GIT_COMMIT_ID;  // version.cpp
 
 // ============================================================================
 // State
@@ -113,8 +154,42 @@ static void keyFor(char* key, size_t size, const char* kind, size_t sensor) {
   snprintf(key, size, "%s%u", kind, (unsigned)sensor);
 }
 
+// Write every sensor's cutoffs, then the version that saved them. The version
+// goes last, so an interrupted write can't pass old cutoffs off as current.
+static void saveCutoffs() {
+  prefs.begin(PREFS_NAMESPACE, false);
+  for (size_t i{0}; i < NUM_SENSORS; i++) {
+    char key[8];
+    keyFor(key, sizeof(key), "lo", i);
+    prefs.putUShort(key, g_cutoffs[i].low);
+    keyFor(key, sizeof(key), "hi", i);
+    prefs.putUShort(key, g_cutoffs[i].high);
+  }
+  prefs.putULong(PREFS_VERSION_KEY, BUILD_TIME);
+  prefs.end();
+}
+
+static void setDefaultCutoffs() {
+  for (size_t i{0}; i < NUM_SENSORS; i++) {
+    g_cutoffs[i] = {DEFAULT_CUTOFF_LOW[i], DEFAULT_CUTOFF_HIGH[i]};
+  }
+}
+
+// Load the saved cutoffs if they were saved by this build or a newer one.
+// Otherwise (older build, or no version saved) overwrite them with this
+// build's defaults.
 static void loadCutoffs() {
   prefs.begin(PREFS_NAMESPACE, true);
+  const uint32_t savedVersion{prefs.getULong(PREFS_VERSION_KEY, 0)};
+  if (savedVersion < BUILD_TIME) {
+    prefs.end();
+    setDefaultCutoffs();
+    saveCutoffs();
+    out("Saved cutoffs are from an older build (%u < %u) or missing: reset to defaults.\n",
+        (unsigned)savedVersion, (unsigned)BUILD_TIME);
+    return;
+  }
+
   for (size_t i{0}; i < NUM_SENSORS; i++) {
     char key[8];
     keyFor(key, sizeof(key), "lo", i);
@@ -128,16 +203,7 @@ static void loadCutoffs() {
     }
   }
   prefs.end();
-}
-
-static void saveCutoffs(size_t sensor) {
-  prefs.begin(PREFS_NAMESPACE, false);
-  char key[8];
-  keyFor(key, sizeof(key), "lo", sensor);
-  prefs.putUShort(key, g_cutoffs[sensor].low);
-  keyFor(key, sizeof(key), "hi", sensor);
-  prefs.putUShort(key, g_cutoffs[sensor].high);
-  prefs.end();
+  out("Loaded saved cutoffs (saved by build %u).\n", (unsigned)savedVersion);
 }
 
 // ============================================================================
@@ -221,6 +287,16 @@ static void printUptime() {
       resetReasonName(), (unsigned)g_occupiedWindows, (unsigned)IN_BED_MIN_WINDOWS);
 }
 
+static void printVersion() {
+  char buf[24];
+  const time_t t{(time_t)BUILD_TIME};
+  struct tm utc;
+  gmtime_r(&t, &utc);
+  strftime(buf, sizeof(buf), "%Y-%m-%d %H:%M:%S", &utc);
+  out("Software version %u (built %s UTC, commit %s)\n", (unsigned)BUILD_TIME, buf,
+      GIT_COMMIT_ID);
+}
+
 static void printCutoffs() {
   for (size_t i{0}; i < NUM_SENSORS; i++) {
     out("S%u (GPIO%u): low %4u  high %4u\n", (unsigned)i,
@@ -232,7 +308,7 @@ static void printHelp() {
   out("Commands:\n");
   out("  set <0-%u|all> <low|high> <value>   set a cutoff (raw ADC 0-%u)\n",
       (unsigned)(NUM_SENSORS - 1), (unsigned)ADC_MAX);
-  out("  show                               show cutoffs, last-in-bed time, latest readings\n");
+  out("  show                               show version, cutoffs, last-in-bed time, latest readings\n");
   out("  defaults                           restore default cutoffs on all sensors\n");
   out("  help                               this list\n");
   out("Cutoffs apply to each sensor's %u ms average reading.\n", (unsigned)AVERAGE_PERIOD_MS);
@@ -282,7 +358,9 @@ static void cmdSet(const char* target, const char* which, const char* valueStr) 
 
   for (size_t i{first}; i <= last; i++) {
     (isLow ? g_cutoffs[i].low : g_cutoffs[i].high) = (uint16_t)value;
-    saveCutoffs(i);
+  }
+  saveCutoffs();
+  for (size_t i{first}; i <= last; i++) {
     out("S%u: low %u  high %u (saved)\n", (unsigned)i, g_cutoffs[i].low, g_cutoffs[i].high);
   }
 }
@@ -306,15 +384,14 @@ static void handleCommand(char* line) {
     }
     cmdSet(tokens[1], tokens[2], tokens[3]);
   } else if (strcmp(cmd, "show") == 0 || strcmp(cmd, "status") == 0) {
+    printVersion();
     printCutoffs();
     printLastInBed();
     printUptime();
     printReadings();
   } else if (strcmp(cmd, "defaults") == 0) {
-    for (size_t i{0}; i < NUM_SENSORS; i++) {
-      g_cutoffs[i] = {DEFAULT_CUTOFF_LOW[i], DEFAULT_CUTOFF_HIGH[i]};
-      saveCutoffs(i);
-    }
+    setDefaultCutoffs();
+    saveCutoffs();
     out("Defaults restored and saved.\n");
     printCutoffs();
   } else if (strcmp(cmd, "help") == 0 || strcmp(cmd, "?") == 0) {
@@ -504,12 +581,14 @@ static void handleState(AsyncWebServerRequest* request) {
 
 // Listen for OTA uploads on <MDNS_HOSTNAME>.local. Our own MDNS.begin()
 // already publishes the hostname, so ArduinoOTA's mDNS is turned off. An
-// upload blocks loop() until it finishes, then the board reboots.
+// upload blocks loop() until it finishes, then the board reboots; onProgress
+// keeps the watchdog fed, so only a stalled upload trips it.
 static void startOta() {
   ArduinoOTA.setHostname(MDNS_HOSTNAME);
   ArduinoOTA.setPassword(OTA_PASSWORD);
   ArduinoOTA.setMdnsEnabled(false);
   ArduinoOTA.onStart([]() { Serial.println("OTA update starting..."); });
+  ArduinoOTA.onProgress([](unsigned, unsigned) { feedLoopWDT(); });
   ArduinoOTA.onEnd([]() { Serial.println("OTA update done, rebooting."); });
   ArduinoOTA.onError([](ota_error_t err) { Serial.printf("OTA error %u\n", err); });
   ArduinoOTA.begin();
@@ -527,11 +606,11 @@ static void confirmFirmware() {
   }
 }
 
-// Bring up mDNS, OTA, and the clock the first time WiFi connects, and re-join if it
-// drops. Sensing never waits on the network.
+// Bring up mDNS, OTA, and the clock the first time WiFi connects. While WiFi is
+// down, retry every WIFI_RETRY_INTERVAL_MS, and restart the board after
+// WIFI_RESTART_TIMEOUT_MS. Sensing never waits on the network.
 static void serviceWifi() {
-  static bool          announced{false};
-  static unsigned long lastCheckMs{0};
+  static bool announced{false};
 
   if (!announced && WiFi.status() == WL_CONNECTED) {
     announced = true;
@@ -548,14 +627,34 @@ static void serviceWifi() {
         ip.c_str(), STATE_PATH);
   }
 
-  const unsigned long now{millis()};
-  if (now - lastCheckMs >= WIFI_CHECK_INTERVAL_MS) {
-    lastCheckMs = now;
-    if (WiFi.status() != WL_CONNECTED) {
-      Serial.println("WiFi lost, reconnecting...");
-      WiFi.disconnect();
-      WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
+  // millis() of the last moment WiFi was up (0, i.e. boot, if never) and of
+  // the last attempt to join
+  static uint32_t lastUpMs{0};
+  static uint32_t lastTryMs{0};
+  static bool     down{false};
+
+  const uint32_t now{millis()};
+  if (WiFi.status() == WL_CONNECTED) {
+    if (down) {
+      down = false;
+      out("WiFi connected after %u s.\n", (unsigned)((now - lastUpMs) / 1000));
     }
+    lastUpMs = lastTryMs = now;
+    return;
+  }
+
+  if (!down && announced) Serial.println("WiFi lost.");
+  down = true;
+  if (now - lastUpMs >= WIFI_RESTART_TIMEOUT_MS) {
+    Serial.printf("No WiFi for %u s, restarting.\r\n", (unsigned)((now - lastUpMs) / 1000));
+    Serial.flush();
+    ESP.restart();
+  }
+  if (now - lastTryMs >= WIFI_RETRY_INTERVAL_MS) {
+    lastTryMs = now;
+    Serial.println("WiFi down, trying to connect...");
+    WiFi.disconnect();
+    WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
   }
 }
 
@@ -621,9 +720,15 @@ static void finishWindow() {
 // ============================================================================
 
 void setup() {
+  // Watch this task (setup() and loop()). The Arduino core feeds the watchdog
+  // before each loop(); a timeout panics, which resets the board.
+  esp_task_wdt_init(WATCHDOG_TIMEOUT_S, true);
+  enableLoopWDT();
+
   Serial.begin(SERIAL_BAUD_RATE);
   Serial.println("\r\n\r\nBed Occupancy");
   Serial.printf("Reset reason: %s\r\n", resetReasonName());
+  printVersion();
 
   pinMode(LED_PIN, OUTPUT);
   digitalWrite(LED_PIN, LED_OFF);
